@@ -1,0 +1,3 @@
+# Keep the tested Qt/Shiboken pair: 6.12.0 corrupts singleton references through
+# Signal(object) on CPython 3.11 (tests/test_qt_shutdown.py reproduces the crash).
+PySide6==6.8.3

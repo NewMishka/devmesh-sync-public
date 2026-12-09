@@ -1,0 +1,125 @@
+"""Independent requirement tests; EXPECTED FAILURES are real regressions, not adjusted expected values.
+The release is not modified. Python standard library only. Run with:
+  python independent_checks.py -v
+"""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent / 'release' / 'codex_keenetic_sync_v063'
+sys.path.insert(0, str(ROOT))
+import codex_sync as eng
+
+
+def cfg_for(path):
+    return {'version':3,'remote_root':'keenetic:Codex-Projects', 'projects':[{'name':'Demo','local':str(path)}]}
+
+
+class ControlsStillWork(unittest.TestCase):
+    def test_portability_rejects_case_collision_per_directory_level(self):
+        with patch.object(eng, 'remote_list', return_value=['Src/a.py','src/b.py']):
+            with self.assertRaises(eng.SyncError):
+                eng.validate_remote_names('keenetic:Codex-Projects/Demo')
+
+    def test_invalid_ready_generation_rejected(self):
+        payload = {**eng.ready_payload('Demo'), 'generation':'corrupt'}
+        self.assertFalse(eng.ready_is_valid(json.dumps(payload).encode(), 'Demo'))
+
+    def test_separate_projects_use_distinct_remote_lock_paths(self):
+        c=cfg_for('/tmp/one')
+        path_a=eng.build_remote_url('https://example.test/dav/', 'keenetic:Codex-Projects/one')+eng.LOCK
+        path_b=eng.build_remote_url('https://example.test/dav/', 'keenetic:Codex-Projects/two')+eng.LOCK
+        self.assertNotEqual(path_a,path_b)
+
+    def test_config_rejects_overlapping_local_projects(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            c=cfg_for(p/'Projects')
+            c['projects'].append({'name':'Child', 'local':str(p/'Projects'/'Child')})
+            with self.assertRaises(eng.SyncError): eng.safe_config(c)
+
+    def test_bisync_requested_to_copy_empty_directories(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=cfg_for(Path(d)/'demo')
+            with patch.object(eng,'APP_DIR',Path(d)/'state'), patch.object(eng,'get_host_id',return_value='host-123'):
+                args=eng.make_bisync_args(c,c['projects'][0])
+            self.assertIn('--create-empty-src-dirs',args)
+
+    def test_project_publication_requires_manifest_fingerprint(self):
+        payload={**eng.ready_payload('Demo'),'generation':'a'*32}
+        payload['manifest_sha256']='0'*64
+        self.assertFalse(eng.ready_is_valid(json.dumps(payload), 'Demo'))
+
+
+class GapsRequiringFixes(unittest.TestCase):
+    def test_ready_publication_must_not_remain_trusted_after_failed_followup_sync(self):
+        """Expectation: failed write attempt invalidates readiness or marks project unsafe for import."""
+        with tempfile.TemporaryDirectory() as d:
+            local=Path(d)/'project';local.mkdir()
+            (local/eng.MARKER).write_text('ok')
+            state=Path(d)/'state';state.mkdir()
+            ready_raw=json.dumps({**eng.ready_payload('Demo'), 'generation':'a'*32}).encode()
+            class Remote:
+                def __init__(self): self.ready=ready_raw
+                def request(self, method, url, **kwargs):
+                    if url.endswith('/_Ready/Demo.json'):
+                        if method=='GET': return (200,self.ready,'"etag"') if self.ready else (404,b'',None)
+                        if method=='DELETE': self.ready=None; return (204,b'',None)
+                    return (404,b'',None)
+            dav=Remote()
+            c=cfg_for(local)
+            r='keenetic:Codex-Projects/Demo'
+            (state/'initialized.json').write_text(json.dumps({'local':str(local),'remote':r,'host':'host-123','filters_sha256':eng.filter_digest(),'empty_dirs':True}))
+            def fail_bisync(*args,**kw): raise eng.SyncError('simulated interrupted transfer')
+            with patch.object(eng,'project_state',return_value=(local,r,state)), \
+                 patch.object(eng,'local_space_check',return_value=4096), \
+                 patch.object(eng,'prepare_dav',return_value=(dav,'https://example.test/dav/')), \
+                 patch.object(eng,'conditional_capabilities'), \
+                 patch.object(eng,'remote_lock',return_value=contextlib.nullcontext()), \
+                 patch.object(eng,'validate_remote_names'), \
+                 patch.object(eng,'ensure_manifest'), \
+                 patch.object(eng,'remote_list',return_value=[eng.MARKER]), \
+                 patch.object(eng,'get_host_id',return_value='host-123'), \
+                 patch.object(eng,'local_baseline_status',return_value='Локальная база корректна; WebDAV не проверен'), \
+                 patch.object(eng,'make_bisync_args',return_value=['bisync',str(local),r]), \
+                 patch.object(eng,'rclone',side_effect=fail_bisync):
+                 with self.assertRaises(eng.SyncError):
+                     eng.sync_one(c,c['projects'][0], 'run')
+            # Fails on v0.6.3: server still advertises it as ready despite failed update.
+            self.assertIsNone(dav.ready,'Ready marker must be revoked/quarantined on interrupted update')
+
+    def test_ready_status_must_validate_bisync_workdir_exists(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent=Path(d)
+            local=parent/'project';local.mkdir();(local/eng.MARKER).write_text('ok')
+            state=parent/'state';state.mkdir()
+            remote='keenetic:Codex-Projects/Demo'
+            (state/'initialized.json').write_text(json.dumps({'local':str(local),'remote':remote,'host':'host-123','filters_sha256':eng.filter_digest(),'empty_dirs':True}))
+            with patch.object(eng,'get_host_id',return_value='host-123'):
+                status=eng.local_baseline_status(local,remote,state)
+            self.assertNotEqual('Локальная база корректна; WebDAV не проверен',status,
+                                'Missing rclone baseline files must not be reported ready')
+
+    def test_doctor_must_report_corrupted_local_baseline_instead_of_just_file_exists(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);local=base/'project';local.mkdir()
+            state=base/'state';state.mkdir()
+            (state/'initialized.json').write_text('{not valid JSON')
+            cfg=cfg_for(local)
+            with patch.object(eng,'project_state',return_value=(local,'keenetic:Codex-Projects/Demo',state)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(eng.SyncError): eng.doctor(cfg,online=False)
+
+    def test_remote_validator_should_ignore_excluded_build_and_git_directories(self):
+        """A user-excluded .git tree must not prevent transfer of unrelated source files."""
+        with patch.object(eng,'remote_list',return_value=['.git/COM1/problem','main.py']):
+            eng.validate_remote_names('keenetic:Codex-Projects/Demo')
+
+
+if __name__=='__main__': unittest.main(verbosity=2)

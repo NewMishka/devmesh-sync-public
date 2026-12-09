@@ -1,0 +1,5 @@
+# SHA-256 manifest must see identical bytes on Windows and Linux.
+* text=auto eol=lf
+# CMD requires CRLF; preserve committed CRLF bytes on every platform.
+*.cmd -text whitespace=cr-at-eol
+*.zip -text

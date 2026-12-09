@@ -1,0 +1,52 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version already committed to main, e.g. 0.6.12'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devmesh-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release source
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: python installer/publish_release.py validate
+  tests:
+    needs: validate
+    uses: ./.github/workflows/tests.yml
+  installers:
+    needs: validate
+    uses: ./.github/workflows/build-installers.yml
+    with:
+      artifact_retention_days: 3
+  release:
+    needs: [tests, installers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: DevMeshSync-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify and attach release assets
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python installer/publish_release.py release

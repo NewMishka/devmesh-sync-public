@@ -1,0 +1,12 @@
+$schema: https://api.gitbook.com/gitbook-docs.yaml
+site:
+  title: DevMesh Sync — руководство
+  structure:
+    - type: space
+      key: devmesh-sync-guide
+      title: Руководство DevMesh Sync
+      path: guide
+      default: true
+      content:
+        directory: ./docs/gitbook
+        language: ru

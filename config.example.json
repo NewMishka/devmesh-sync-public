@@ -1,0 +1,8 @@
+{
+  "version": 3,
+  "remote_root": "keenetic:Codex-Projects",
+  "projects": [
+    {"name": "ProjectA", "local": "C:\\Development\\ProjectA"},
+    {"name": "ProjectB", "local": "C:\\GitHub\\ProjectB"}
+  ]
+}

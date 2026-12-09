@@ -1,0 +1,220 @@
+name: Build native installers
+on:
+  workflow_call:
+    inputs:
+      artifact_retention_days:
+        type: number
+        default: 1
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**.py'
+      - 'installer/**'
+      - 'assets/**'
+      - 'requirements*.txt'
+      - 'filters.txt'
+      - 'install_shortcut_*'
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - 'installer/**'
+      - 'assets/**'
+      - 'requirements*.txt'
+      - 'filters.txt'
+      - 'install_shortcut_*'
+      - '.github/workflows/**'
+
+concurrency:
+  group: devmesh-installers-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test installer interfaces
+        run: python -m unittest tests.test_installers_contract tests.test_packaged_payload -v
+      - name: Install build dependencies
+        run: python -m pip install --disable-pip-version-check 'PyInstaller==6.16.0' -r requirements-gui.txt cryptography
+      - name: Bundle Python, Qt and checked rclone
+        run: python installer/build_app.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: GUI setup regressions
+        shell: pwsh
+        run: |
+          python -m pip install cryptography
+          $env:PATH = "${{ github.workspace }}\dist\DevMeshSync\tools;$env:PATH"
+          python -m unittest tests.test_background tests.test_connection_diagnostics tests.test_tray_gui tests.test_qt_shutdown tests.test_webdav_setup tests.test_setup_gui tests.test_webdav_rclone tests.test_ui_theme tests.test_calm_center_gui tests.test_webdav_navigation tests.test_remote_names tests.test_folder_setup_gui tests.test_settings_layout tests.test_ui_controls tests.test_branding tests.test_shortcuts -v
+          if ($LASTEXITCODE -ne 0) { throw 'WebDAV regression tests failed' }
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Compile native setup.exe
+        shell: pwsh
+        run: |
+          $iscc = '${{ github.workspace }}\nonexistent.exe'
+          $locations = @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe','C:\Program Files\Inno Setup 6\ISCC.exe')
+          foreach ($p in $locations) { if (Test-Path $p) { $iscc = $p; break } }
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          if (!(Test-Path $iscc)) {
+            foreach ($p in $locations) { if (Test-Path $p) { $iscc = $p; break } }
+          }
+          if (!(Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          & $iscc installer\devmesh.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
+          $installers = @(Get-ChildItem dist\installers -File -Filter '*.exe')
+          if ($installers.Count -ne 1) { throw 'Expected one Windows installer' }
+          "DEVMESH_SETUP_PATH=$($installers[0].FullName)" >> $env:GITHUB_ENV
+          Get-FileHash dist\installers\*.exe -Algorithm SHA256
+      - name: Silent installer smoke test and shortcuts
+        shell: pwsh
+        run: |
+          $setup = $env:DEVMESH_SETUP_PATH
+          $expectedVersion = [regex]::Match((Split-Path $setup -Leaf), '^DevMeshSync-Setup-(\d+\.\d+\.\d+)-win-x64\.exe$').Groups[1].Value
+          if ((Get-Item $setup).VersionInfo.ProductVersion.Trim() -ne $expectedVersion) { throw 'Windows installer version mismatch' }
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -WindowStyle Hidden -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Installer returned $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\DevMesh Sync'
+          Add-Type -AssemblyName System.Drawing
+          foreach ($binary in @($setup, (Join-Path $dir 'DevMeshSync.exe'), (Join-Path $dir 'DevMeshCLI.exe'))) {
+            $nativeIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($binary)
+            if (!$nativeIcon) { throw "Missing executable icon: $binary" }
+            $bitmap = $nativeIcon.ToBitmap()
+            try {
+              $greenPixels = 0
+              for ($x = 0; $x -lt $bitmap.Width; $x++) {
+                for ($y = 0; $y -lt $bitmap.Height; $y++) {
+                  $color = $bitmap.GetPixel($x, $y)
+                  if ($color.A -gt 100 -and $color.G -gt ($color.R + 16) -and $color.G -gt ($color.B + 8)) { $greenPixels++ }
+                }
+              }
+              if ($greenPixels -lt ($bitmap.Width * $bitmap.Height * 0.12)) { throw "Chosen green logo missing: $binary" }
+            } finally { $bitmap.Dispose(); $nativeIcon.Dispose() }
+          }
+          foreach ($f in @('DevMeshSync.exe','DevMeshCLI.exe','tools\rclone.exe','configure-webdav.cmd')) {
+            if (!(Test-Path (Join-Path $dir $f))) { throw "Missing installed: $f" }
+          }
+          python installer/verify_payload.py dist/DevMeshSync $dir
+          if ($LASTEXITCODE -ne 0) { throw 'Installed payload differs from the bundle' }
+          "Windows installer: $((Get-Item $setup).Length) bytes" >> $env:GITHUB_STEP_SUMMARY
+          & (Join-Path $dir 'DevMeshCLI.exe') --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI is broken' }
+          & (Join-Path $dir 'DevMeshSync.exe') --self-check
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged GUI smoke test failed' }
+          if (!(Test-Path (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\DevMesh Sync.lnk'))) {
+            throw 'Start Menu shortcut was not created'
+          }
+          if (!(Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'DevMesh Sync.lnk'))) {
+            throw 'Desktop shortcut was not created'
+          }
+          $setupLink = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\DevMesh Sync — настройка WebDAV.lnk'
+          Get-ChildItem (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs') -Filter '*DevMesh*.lnk' | Select-Object Name,FullName | Format-List
+          if (!(Test-Path -LiteralPath $setupLink)) { throw "WebDAV shortcut missing: $setupLink" }
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($setupLink)
+          Write-Host "WebDAV shortcut target: $($shortcut.TargetPath)"
+          Write-Host "WebDAV shortcut arguments: $($shortcut.Arguments)"
+          Write-Host "WebDAV shortcut bytes: $([Convert]::ToBase64String([IO.File]::ReadAllBytes($setupLink)))"
+          $shell = New-Object -ComObject Shell.Application
+          $item = $shell.Namespace((Split-Path $setupLink)).ParseName((Split-Path $setupLink -Leaf))
+          $link = $item.GetLink
+          if ($item.ExtendedProperty('System.AppUserModel.ID') -ne 'DevMesh.DevMeshSync') {
+            throw 'WebDAV shortcut application identity does not match the GUI'
+          }
+          $target = [Environment]::ExpandEnvironmentVariables($link.Path)
+          $arguments = $link.Arguments
+          Write-Host "Shell shortcut target: $target"
+          Write-Host "Shell shortcut arguments: $arguments"
+          if ($target -ne (Join-Path $dir 'DevMeshSync.exe') -or $arguments -ne '--setup-webdav') {
+            throw 'WebDAV shortcut must launch GUI directly'
+          }
+          $env:CODEX_SYNC_HOME = Join-Path $env:RUNNER_TEMP 'devmesh-setup-smoke'
+          $env:RCLONE_CONFIG = Join-Path $env:RUNNER_TEMP 'devmesh-setup-smoke-rclone.conf'
+          $gui = Start-Process -FilePath $target -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 4
+            if ($gui.HasExited) { throw 'WebDAV GUI shortcut exited unexpectedly' }
+            if (Test-Path (Join-Path $env:CODEX_SYNC_HOME 'config.json')) { throw 'Setup saved settings without approval' }
+            if (Test-Path $env:RCLONE_CONFIG) { throw 'Setup wrote rclone config without approval' }
+          } finally { if (!$gui.HasExited) { Stop-Process -Id $gui.Id } }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DevMeshSync-Windows-Setup
+          path: dist/installers/*.exe
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact_retention_days || 1 }}
+          compression-level: 0
+  ubuntu:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test installer interfaces
+        run: python -m unittest tests.test_installers_contract tests.test_packaged_payload -v
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libxcb-xinput0
+          python -m pip install --disable-pip-version-check 'PyInstaller==6.16.0' -r requirements-gui.txt cryptography
+      - name: Bundle Python, Qt and checked rclone
+        run: python installer/build_app.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Create native deb package
+        run: |
+          python installer/build_deb.py
+          dpkg-deb --contents dist/installers/*.deb | grep -E 'DevMeshCLI|DevMeshSync|rclone|\.desktop'
+          sha256sum dist/installers/*.deb
+      - name: GUI setup regressions
+        run: PATH="$PWD/dist/DevMeshSync/tools:$PATH" QT_QPA_PLATFORM=offscreen python -m unittest tests.test_background tests.test_connection_diagnostics tests.test_tray_gui tests.test_qt_shutdown tests.test_webdav_setup tests.test_setup_gui tests.test_webdav_rclone tests.test_ui_theme tests.test_calm_center_gui tests.test_webdav_navigation tests.test_remote_names tests.test_folder_setup_gui tests.test_settings_layout tests.test_ui_controls tests.test_branding tests.test_shortcuts -v
+      - name: Install DEB and check desktop launchers
+        run: |
+          shopt -s nullglob
+          packages=(./dist/installers/*.deb)
+          test "${#packages[@]}" -eq 1
+          sudo apt-get install -y "${packages[0]}"
+          test -x /usr/bin/devmesh-sync
+          test -f /usr/share/applications/devmesh-sync.desktop
+          test -f /usr/share/applications/devmesh-sync-setup.desktop
+          python installer/verify_payload.py dist/DevMeshSync /opt/devmesh-sync/DevMeshSync
+          printf 'Ubuntu installer: %s bytes\n' "$(stat --format='%s' "${packages[0]}")" >> "$GITHUB_STEP_SUMMARY"
+          devmesh-sync --cli --help >/dev/null
+          QT_QPA_PLATFORM=offscreen devmesh-sync --self-check
+          grep -Fx 'Exec=/usr/bin/devmesh-sync --setup-webdav' /usr/share/applications/devmesh-sync-setup.desktop
+          grep -Fx 'Terminal=false' /usr/share/applications/devmesh-sync-setup.desktop
+          grep -Fx 'StartupWMClass=devmesh-sync' /usr/share/applications/devmesh-sync.desktop
+          grep -Fx 'StartupWMClass=devmesh-sync' /usr/share/applications/devmesh-sync-setup.desktop
+          cmp assets/branding/devmesh-sync.svg /usr/share/icons/hicolor/scalable/apps/devmesh-sync.svg
+          for size in 16 20 24 32 40 48 64 128 256 512; do
+            cmp "assets/branding/devmesh-sync-$size.png" "/usr/share/icons/hicolor/${size}x${size}/apps/devmesh-sync.png"
+          done
+          export CODEX_SYNC_HOME="$RUNNER_TEMP/devmesh-setup-smoke"
+          export RCLONE_CONFIG="$RUNNER_TEMP/devmesh-setup-smoke-rclone.conf"
+          set +e
+          QT_QPA_PLATFORM=offscreen timeout 5s devmesh-sync --setup-webdav
+          result=$?
+          set -e
+          test "$result" -eq 124
+          test ! -f "$CODEX_SYNC_HOME/config.json"
+          test ! -f "$RCLONE_CONFIG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DevMeshSync-Ubuntu-DEB
+          path: dist/installers/*.deb
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact_retention_days || 1 }}
+          compression-level: 0
